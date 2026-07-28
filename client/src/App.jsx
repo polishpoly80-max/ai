@@ -343,6 +343,8 @@ function App() {
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [customAccentColor, setCustomAccentColor] = useState(() => localStorage.getItem("axiom_accent_color") || "");
   const [textSize, setTextSize] = useState(() => localStorage.getItem("axiom_text_size") || "medium");
+  const [webSearchEnabled, setWebSearchEnabled] = useState(false);
+  const [webSearchResults, setWebSearchResults] = useState(null);
   const [snoozeUntil, setSnoozeUntil] = useState(() => { try { const v = localStorage.getItem("axiom_snooze_until"); return v ? Number(v) : 0; } catch { return 0; } });
   const [incognito, setIncognito] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -373,6 +375,8 @@ function App() {
   const [speechRate, setSpeechRate] = useState(() => { try { const v = localStorage.getItem("axiom_speech_rate"); return v ? parseFloat(v) : 1.1; } catch { return 1.1; } });
   const [speechPitch, setSpeechPitch] = useState(() => { try { const v = localStorage.getItem("axiom_speech_pitch"); return v ? parseFloat(v) : 1.0; } catch { return 1.0; } });
   const [voices, setVoices] = useState([]);
+  const [syncToken, setSyncToken] = useState(() => localStorage.getItem("axiom_sync_token") || null);
+  const [syncState, setSyncState] = useState("offline");
 
   const currentChat = chats.find((c) => c.id === currentChatId);
   const messages = currentChat?.messages || [];
@@ -406,10 +410,21 @@ function App() {
         setError("Storage full. Try removing old chats or images.");
       }
     }
+    if (syncToken) {
+      fetch("/api/sync/chat", {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + syncToken },
+        body: JSON.stringify(chat),
+      }).catch(() => {});
+    }
   }
 
   function removeChatFromStorage(chatId) {
     localStorage.removeItem("chatbox_chat_" + chatId);
+    if (syncToken) {
+      fetch("/api/sync/chat/" + chatId, {
+        method: "DELETE", headers: { Authorization: "Bearer " + syncToken },
+      }).catch(() => {});
+    }
   }
 
   function loadChatFromStorage(chatId) {
@@ -439,9 +454,27 @@ function App() {
     return { "--accent-gradient": c.gradient, "--accent-glow": c.glow, "--accent-bg": c.bg, "--accent-color": "#cbd5e1" };
   }
 
-  function handleAuth(e) {
+  async function handleAuth(e) {
     e.preventDefault();
     if (authMode === "login") {
+      try {
+        const res = await fetch("/api/auth/login", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: authForm.email, password: authForm.password }),
+        });
+        if (res.ok) {
+          const { user: serverUser, token } = await res.json();
+          const companion = serverUser.companion || "nova";
+          setSelectedCompanion(companion);
+          setUser(serverUser);
+          localStorage.setItem("chatbox_current_user", JSON.stringify(serverUser));
+          setSyncToken(token);
+          localStorage.setItem("axiom_sync_token", token);
+          setPage("main");
+          setTimeout(() => loadFromServer(), 100);
+          return;
+        }
+      } catch {}
       const stored = localStorage.getItem("chatbox_users");
       const users = stored ? JSON.parse(stored) : [];
       const found = users.find((u) => u.email === authForm.email && u.password === authForm.password);
@@ -463,6 +496,22 @@ function App() {
         setError("Choose your AI companion");
         return;
       }
+      try {
+        const res = await fetch("/api/auth/signup", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: authForm.name, email: authForm.email, password: authForm.password, companion: selectedCompanion }),
+        });
+        if (res.ok) {
+          const { user: serverUser, token } = await res.json();
+          setUser(serverUser);
+          localStorage.setItem("chatbox_current_user", JSON.stringify(serverUser));
+          setSyncToken(token);
+          localStorage.setItem("axiom_sync_token", token);
+          setPage("main");
+          setTimeout(() => syncToServer(), 500);
+          return;
+        }
+      } catch {}
       const stored = localStorage.getItem("chatbox_users");
       const users = stored ? JSON.parse(stored) : [];
       if (users.find((u) => u.email === authForm.email)) {
@@ -486,7 +535,10 @@ function App() {
     setSelectedCompanion(null);
     setAuthStep("start");
     setAuthMode("login");
+    setSyncToken(null);
+    setSyncState("offline");
     localStorage.removeItem("chatbox_current_user");
+    localStorage.removeItem("axiom_sync_token");
     speechSynthesis.cancel();
   }
 
@@ -701,6 +753,60 @@ function App() {
       if (full) {
         setChats((prev) => prev.map((c) => c.id === lastId ? full : c));
       }
+    }
+  }
+
+  async function syncToServer() {
+    if (!syncToken || !user) return;
+    setSyncState("syncing");
+    try {
+      const allChats = [];
+      for (const chat of chats) {
+        const full = loadChatFromStorage(chat.id);
+        if (full) allChats.push(full);
+      }
+      await fetch("/api/sync/chats/batch", {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + syncToken },
+        body: JSON.stringify({ chats: allChats }),
+      });
+      if (user) {
+        await fetch("/api/sync/user", {
+          method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + syncToken },
+          body: JSON.stringify({ name: user.name, companion: user.companion }),
+        });
+      }
+      setSyncState("online");
+    } catch {
+      setSyncState("online");
+    }
+  }
+
+  async function loadFromServer() {
+    if (!syncToken) return;
+    try {
+      const res = await fetch("/api/sync/chats", { headers: { Authorization: "Bearer " + syncToken } });
+      if (!res.ok) return;
+      const { chats: serverChats } = await res.json();
+      if (serverChats.length > 0) {
+        for (const chat of serverChats) {
+          saveChatToStorage(chat);
+        }
+        const index = serverChats.map(({ id, name, createdAt, incognito, folder }) => ({ id, name, createdAt, incognito, folder }));
+        saveChatIndex(index);
+        setChats(serverChats);
+        setCurrentChatId(serverChats[serverChats.length - 1].id);
+      }
+      const userRes = await fetch("/api/sync/user", { headers: { Authorization: "Bearer " + syncToken } });
+      if (userRes.ok) {
+        const { user: serverUser } = await userRes.json();
+        if (serverUser) {
+          setUser((prev) => ({ ...prev, ...serverUser }));
+          localStorage.setItem("chatbox_current_user", JSON.stringify({ ...user, ...serverUser }));
+        }
+      }
+      setSyncState("online");
+    } catch {
+      setSyncState("online");
     }
   }
 
@@ -1481,9 +1587,12 @@ function App() {
           <button className="topbar-btn" onClick={toggleTheme} title="Toggle theme">
             {theme === "dark" ? <SunIcon /> : <MoonIcon />}
           </button>
+          <button className={`topbar-btn ${syncState === "syncing" ? "active" : ""}`} onClick={() => { if (syncToken) { syncToServer(); } else { setShowSettings(true); } }} title={syncState === "online" ? "Cloud synced" : syncState === "syncing" ? "Syncing..." : "Cloud sync offline"}>
+            {syncState === "online" ? "☁️" : syncState === "syncing" ? "🔄" : "🌥️"}
+          </button>
           <div className="topbar-user" onClick={() => { setProfileName(user?.name || ""); setShowProfileModal(true); }}>
-            <div className="topbar-avatar" style={{ background: COMPANIONS.find((c) => c.id === (user?.companion || "nova"))?.gradient || "#cbd5e1" }}>
-              {COMPANIONS.find((c) => c.id === (user?.companion || "nova"))?.emoji || "✦"}
+            <div className="topbar-avatar" style={{ background: COMPANIONS.find((c) => c.id === (user?.companion || "nova"))?.gradient || "#cbd5e1", overflow: "hidden" }}>
+              {user?.avatar && user.avatar.startsWith("data:") ? <img src={user.avatar} alt="" style={{ width: "100%", height: "100%", borderRadius: "50%", objectFit: "cover" }} /> : (COMPANIONS.find((c) => c.id === (user?.companion || "nova"))?.emoji || "✦")}
             </div>
             <span className="topbar-user-name">{user?.name || "User"}</span>
           </div>
@@ -1860,7 +1969,22 @@ function App() {
               </select>
             </div>
             <div className="settings-field">
-              <label>App Icon</label>
+              <label>☁️ Cloud Sync</label>
+              {syncToken ? (
+                <div style={{ display: "flex", gap: 8, alignItems: "center", padding: "8px 12px", background: "var(--bg3)", borderRadius: 8, fontSize: 13 }}>
+                  <span style={{ flex: 1, color: "var(--text2)" }}>✅ Synced to cloud</span>
+                  <button className="modal-btn secondary" style={{ padding: "6px 12px", margin: 0, flex: 0, fontSize: 12 }} onClick={() => { setSyncToken(null); setSyncState("offline"); localStorage.removeItem("axiom_sync_token"); }}>Disconnect</button>
+                </div>
+              ) : (
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input type="email" className="auth-field-input" style={{ flex: 1, background: "var(--bg3)", border: "1px solid var(--border)", borderRadius: 10, padding: "10px 12px", color: "var(--text)", fontFamily: "inherit", fontSize: 13, outline: "none" }} placeholder="Cloud email" value={authForm.email} onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })} />
+                  <input type="password" className="auth-field-input" style={{ flex: 1, background: "var(--bg3)", border: "1px solid var(--border)", borderRadius: 10, padding: "10px 12px", color: "var(--text)", fontFamily: "inherit", fontSize: 13, outline: "none" }} placeholder="Password" value={authForm.password} onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })} />
+                  <button className="modal-btn primary" style={{ padding: "10px 14px", margin: 0, flex: 0, fontSize: 12 }} onClick={async () => { try { const r = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: authForm.email, password: authForm.password }) }); if (r.ok) { const d = await r.json(); setSyncToken(d.token); localStorage.setItem("axiom_sync_token", d.token); setSyncState("online"); setAuthForm({ ...authForm, email: "", password: "" }); setTimeout(() => loadFromServer(), 100); } else { const e = await r.json(); setError(e.error); } } catch { setError("Could not connect"); } }}>Connect</button>
+                </div>
+              )}
+            </div>
+            <div className="settings-field">
+              <label>🎨 App Icon</label>
               <div className="logo-selector">
                 {LOGO_OPTIONS.map((opt) => (
                   <button key={opt.id} className={`logo-option ${(selectedLogo !== "default" ? selectedLogo : companion?.logo || "rocket") === opt.id ? "active" : ""}`} onClick={() => updateLogo(opt.id)}>
@@ -1942,10 +2066,20 @@ function App() {
         <div className="modal-overlay" onClick={() => setShowProfileModal(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-icon"><UserIcon size={24} /></div>
-            <h3 className="modal-title">Edit Profile</h3>
-            <p className="modal-sub">Update your display name</p>
+            <h3 className="modal-title">👤 Edit Profile</h3>
+            <p className="modal-sub">Update your display name and avatar</p>
             <div className="settings-field">
-              <label>Display Name</label>
+              <label>🖼️ Avatar</label>
+              <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 8 }}>
+                <div className="topbar-avatar" style={{ width: 48, height: 48, fontSize: 20, background: COMPANIONS.find((c) => c.id === (user?.companion || "nova"))?.gradient || "#cbd5e1" }}>
+                  {(user?.avatar && user.avatar.startsWith("data:")) ? <img src={user.avatar} alt="Avatar" style={{ width: "100%", height: "100%", borderRadius: "50%", objectFit: "cover" }} /> : (COMPANIONS.find((c) => c.id === (user?.companion || "nova"))?.emoji || "✦")}
+                </div>
+                <button className="modal-btn secondary" style={{ flex: 0, padding: "6px 12px", margin: 0, fontSize: 12 }} onClick={() => { const input = document.createElement("input"); input.type = "file"; input.accept = "image/*"; input.onchange = (e) => { const f = e.target.files?.[0]; if (f) { const r = new FileReader(); r.onload = (ev) => { const dataUrl = ev.target.result; setUser((prev) => ({ ...prev, avatar: dataUrl })); localStorage.setItem("chatbox_current_user", JSON.stringify({ ...user, avatar: dataUrl })); }; r.readAsDataURL(f); } }; input.click(); }}>📷 Upload</button>
+                {user?.avatar && <button className="modal-btn secondary" style={{ flex: 0, padding: "6px 12px", margin: 0, fontSize: 12 }} onClick={() => { setUser((prev) => ({ ...prev, avatar: "" })); localStorage.setItem("chatbox_current_user", JSON.stringify({ ...user, avatar: "" })); }}>Remove</button>}
+              </div>
+            </div>
+            <div className="settings-field">
+              <label>📝 Display Name</label>
               <input type="text" className="auth-field-input" style={{ width: "100%", background: "var(--bg3)", border: "1px solid var(--border2)", borderRadius: 12, padding: "12px 14px", color: "var(--text)", fontFamily: "inherit", fontSize: 14, outline: "none" }} placeholder="Your name" value={profileName} onChange={(e) => setProfileName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && updateProfile()} />
             </div>
             <div className="modal-actions">
